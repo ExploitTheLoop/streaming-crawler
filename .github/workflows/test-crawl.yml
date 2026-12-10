@@ -16,7 +16,7 @@ jobs:
 
       - name: Install dependencies and Chrome
         run: |
-          pip install -r requirements.txt fastapi uvicorn
+          pip install -r requirements.txt
           patchright install chrome
 
       - name: Run one-time crawl test
