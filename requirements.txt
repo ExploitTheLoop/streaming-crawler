@@ -1,5 +1,8 @@
+playwright
 patchright
 playwright-captcha
 beautifulsoup4
 supabase
 python-dotenv
+fastapi
+uvicorn
