@@ -2,7 +2,7 @@ name: Automated Stream Crawl
 
 on:
   schedule:
-    - cron: '0 */5 * * *' # Runs automatically every 5 hours
+    - cron: '0 */4 * * *' # Runs every 4 hours
   workflow_dispatch:      # Keeps the manual "Run workflow" button
 
 jobs:
@@ -25,4 +25,14 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u test_run.py
+        run: |
+          set -o pipefail
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u test_run.py 2>&1 | tee crawl.log
+
+      - name: Upload full crawl log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-crawl-log
+          path: crawl.log
+          retention-days: 7
