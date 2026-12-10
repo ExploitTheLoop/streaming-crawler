@@ -1,7 +1,9 @@
-name: Manual Test Crawl
+name: Automated Stream Crawl
 
 on:
-  workflow_dispatch:
+  schedule:
+    - cron: '0 */5 * * *' # Runs automatically every 5 hours
+  workflow_dispatch:      # Keeps the manual "Run workflow" button
 
 jobs:
   test-crawl:
@@ -19,8 +21,8 @@ jobs:
           pip install -r requirements.txt
           patchright install chrome
 
-      - name: Run one-time crawl test
+      - name: Run crawler
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python test_run.py
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u test_run.py
