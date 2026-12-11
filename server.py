@@ -50,7 +50,7 @@ async def startup_event():
             domain = response.data[0]["value"]
             global TARGET_URLS
             TARGET_URLS = [
-                f"{domain}/release-year/2026/",
+                f"{domain}/genre/top-rated/",
                 f"{domain}/genre/tv-shows/"
             ]
             MASTER_DATA["categories"] = [
