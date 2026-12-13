@@ -6,10 +6,12 @@ sys.stderr.reconfigure(line_buffering=True)
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from patchright.async_api import async_playwright
 import asyncio
+import re
 import time
 import random
 import uvicorn
 import os
+from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from supabase import create_client, Client
 from dotenv import load_dotenv
@@ -29,7 +31,18 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 EXPIRY_LIMIT = 18000
 FRESH_THRESHOLD = 9000  # 2.5 hours (ensures 4-hour cron refreshes all 6-hour links)
 
+M3U8_RE = re.compile(r'https?://[^\s"\'<>\\]+\.m3u8[^\s"\'<>\\]*', re.I)
+
+# Known ad/tracker hosts that slow down Chrome under xvfb without helping extraction
+BLOCKED_AD_DOMAINS = (
+    "doubleclick.net", "googlesyndication.com", "google-analytics.com",
+    "googletagmanager.com", "agl002.online", "popads.net", "popcash.net",
+    "exoclick.com", "adsterra.com", "profitablegate", "highperformanceformat",
+    "onclickalgo", "monetag", "acscdn.com", "tsyndicate.com",
+)
+
 # Global variables for dynamic config
+TARGET_DOMAIN = ""
 TARGET_URLS = []
 MASTER_DATA = {
     "status": "idle",
@@ -41,6 +54,8 @@ MASTER_DATA = {
 
 def extract_poster_url(img):
     """Return the first real HTTP(S) image URL, ignoring base64 placeholders."""
+    if not img:
+        return None
     for attr in ("data-lazy-src", "data-src", "data-original", "data-srcset", "srcset", "src"):
         raw = img.get(attr)
         if not raw:
@@ -53,6 +68,14 @@ def extract_poster_url(img):
     return None
 
 
+def find_m3u8_in_text(text: str):
+    if not text:
+        return None
+    cleaned = text.replace("\\/", "/")
+    match = M3U8_RE.search(cleaned)
+    return match.group(0) if match else None
+
+
 @app.on_event("startup")
 async def startup_event():
     """Fetch the domain from Supabase on startup."""
@@ -60,68 +83,189 @@ async def startup_event():
     try:
         response = supabase.table("config").select("value").eq("key", "target_domain").execute()
         if response.data:
-            domain = response.data[0]["value"]
-            global TARGET_URLS
+            global TARGET_DOMAIN, TARGET_URLS
+            TARGET_DOMAIN = response.data[0]["value"].rstrip("/")
             TARGET_URLS = [
-                f"{domain}/genre/top-rated/",
-                f"{domain}/genre/tv-shows/"
+                f"{TARGET_DOMAIN}/genre/top-rated/",
+                f"{TARGET_DOMAIN}/genre/tv-shows/",
             ]
             MASTER_DATA["categories"] = [
                 {"title": "2026 Releases", "url": TARGET_URLS[0]},
-                {"title": "TV Shows", "url": TARGET_URLS[1]}
+                {"title": "TV Shows", "url": TARGET_URLS[1]},
             ]
-            print(f"✅ Domain loaded: {domain}", flush=True)
+            print(f"✅ Domain loaded: {TARGET_DOMAIN}", flush=True)
         else:
             print("⚠️ No domain found in config table.", flush=True)
     except Exception as e:
         print(f"❌ Failed to load domain from Supabase: {e}", flush=True)
 
 
-async def extract_stream_link(page, movie_url):
-    """Extracts the stream URL (and og:image poster fallback) from a movie page."""
-    captured_url = None
-    captured_referer = ""
-    poster_fallback = None
+async def configure_ad_and_popup_guards(context):
+    """Close ad popups automatically and abort heavy third-party ad requests."""
+    def on_popup(popup):
+        if len(context.pages) > 1:
+            asyncio.create_task(popup.close())
 
-    def handle_request(request):
-        nonlocal captured_url, captured_referer
-        if ".m3u8" in request.url and not captured_url:
-            captured_url = request.url
-            captured_referer = request.headers.get("referer", "")
+    context.on("page", on_popup)
 
-    page.on("request", handle_request)
+    async def route_handler(route):
+        req = route.request
+        url_low = req.url.lower()
+        if any(bad in url_low for bad in BLOCKED_AD_DOMAINS):
+            await route.abort()
+            return
+        if req.resource_type in ("font", "stylesheet"):
+            await route.abort()
+            return
+        await route.continue_()
 
-    try:
-        print(f"  Navigating to {movie_url}", flush=True)
-        await page.goto(movie_url, wait_until="domcontentloaded", timeout=60000)
+    await context.route("**/*", route_handler)
 
+
+async def extract_m3u8_from_iframes(context, page, movie_url: str, html: str):
+    """Check loaded frames and fetch player iframe URLs directly for embedded .m3u8."""
+    for frame in page.frames:
+        frame_url = frame.url or ""
+        if not frame_url.startswith("http") or "youtube.com" in frame_url or "youtu.be" in frame_url:
+            continue
         try:
-            og_img = await page.locator('meta[property="og:image"]').get_attribute("content")
-            if og_img:
-                og_img = og_img.strip()
-                if og_img.startswith("//"):
-                    og_img = f"https:{og_img}"
-                if og_img.startswith(("http://", "https://")):
-                    poster_fallback = og_img
+            frame_html = await frame.content()
+            found = find_m3u8_in_text(frame_html)
+            if found:
+                referer = f"{frame_url.split('/')[0]}//{frame_url.split('/')[2]}/"
+                return found, referer
         except Exception:
             pass
 
-        # Wait for the video player to fire the .m3u8 request
-        for _ in range(15):
+    soup = BeautifulSoup(html, "html.parser")
+    iframe_urls = []
+    for iframe in soup.find_all("iframe"):
+        src = (iframe.get("src") or iframe.get("data-src") or "").strip()
+        if not src:
+            continue
+        if src.startswith("//"):
+            src = f"https:{src}"
+        elif src.startswith("/"):
+            src = urljoin(movie_url, src)
+        low = src.lower()
+        if not low.startswith(("http://", "https://")) or "youtube" in low or "trailer" in (iframe.get("id") or "").lower():
+            continue
+        if src not in iframe_urls:
+            iframe_urls.append(src)
+
+    for embed_url in iframe_urls:
+        try:
+            resp = await context.request.get(
+                embed_url,
+                headers={"Referer": movie_url},
+                timeout=15000,
+            )
+            if resp.ok:
+                embed_html = await resp.text()
+                found = find_m3u8_in_text(embed_html)
+                if found:
+                    referer = f"{embed_url.split('/')[0]}//{embed_url.split('/')[2]}/"
+                    return found, referer
+        except Exception:
+            pass
+
+    return None, None
+
+
+async def extract_stream_link(context, movie_url: str):
+    """Extracts the stream URL (and og:image poster fallback) using a fresh tab per movie."""
+    poster_fallback = None
+    for attempt in range(2):
+        page = await context.new_page()
+        captured_url = None
+        captured_referer = ""
+
+        def handle_request(request):
+            nonlocal captured_url, captured_referer
+            if ".m3u8" in request.url.lower() and not captured_url:
+                captured_url = request.url
+                captured_referer = request.headers.get("referer", "")
+
+        page.on("request", handle_request)
+
+        try:
+            print(f"  Navigating to {movie_url} (attempt {attempt + 1})", flush=True)
+            await page.goto(movie_url, wait_until="domcontentloaded", timeout=45000)
+
+            try:
+                og_img = await page.locator('meta[property="og:image"]').get_attribute("content")
+                if og_img:
+                    og_img = og_img.strip()
+                    if og_img.startswith("//"):
+                        og_img = f"https:{og_img}"
+                    if og_img.startswith(("http://", "https://")):
+                        poster_fallback = og_img
+            except Exception:
+                pass
+
+            for _ in range(8):
+                if captured_url:
+                    break
+                await page.wait_for_timeout(1000)
+
+            if not captured_url:
+                page_html = await page.content()
+                found_url, found_ref = await extract_m3u8_from_iframes(context, page, movie_url, page_html)
+                if found_url:
+                    captured_url = found_url
+                    captured_referer = found_ref or ""
+
+            if not captured_url:
+                for _ in range(8):
+                    if captured_url:
+                        break
+                    await page.wait_for_timeout(1000)
+
             if captured_url:
-                break
-            await page.wait_for_timeout(1000)
-    except Exception as e:
-        print(f"  ❌ Stream extraction failed: {e}", flush=True)
-    finally:
-        page.remove_listener("request", handle_request)
+                return {
+                    "stream_url": captured_url,
+                    "referer": captured_referer or "https://speedostream1.com/",
+                    "extracted_at": int(time.time()),
+                    "poster": poster_fallback,
+                }
+        except Exception as e:
+            print(f"  ❌ Stream extraction error (attempt {attempt + 1}): {e}", flush=True)
+        finally:
+            try:
+                page.remove_listener("request", handle_request)
+            except Exception:
+                pass
+            await page.close()
+
+        await asyncio.sleep(1.5)
 
     return {
-        "stream_url": captured_url,
-        "referer": captured_referer or "https://speedostream1.com/",
-        "extracted_at": int(time.time()) if captured_url else None,
+        "stream_url": None,
+        "referer": None,
+        "extracted_at": None,
         "poster": poster_fallback,
     }
+
+
+def parse_movie_cards(html_content: str):
+    """Extract unique movie cards cleanly from YoMovies grid items."""
+    soup = BeautifulSoup(html_content, "html.parser")
+    cards = soup.select(".ml-item a, article a") or soup.find_all("a")
+    movies = []
+    seen = set()
+    for a in cards:
+        href = (a.get("href") or "").strip()
+        if not href or "category" in href or "page/" in href or "/genre/" in href or href.startswith("#"):
+            continue
+        img = a.find("img")
+        if not img:
+            continue
+        title = (a.get("title") or img.get("alt") or a.get_text(" ", strip=True) or "").strip()
+        poster = extract_poster_url(img)
+        if title and len(title) > 2 and href not in seen:
+            seen.add(href)
+            movies.append({"title": title, "url": href, "poster": poster})
+    return movies
 
 
 async def crawl_specific_pages():
@@ -131,12 +275,14 @@ async def crawl_specific_pages():
 
     print("🚀 STARTING CRAWL WITH PATCHRIGHT...", flush=True)
 
-    # Fetch existing fresh movies from Supabase (under 2.5 hours old)
+    # Load ALL existing rows so we never overwrite a working link with NULL on transient failure
+    existing_rows = {}
     existing_fresh = {}
     try:
-        res = supabase.table("movies").select("url, stream_url, referer, extracted_at").execute()
+        res = supabase.table("movies").select("url, title, poster, stream_url, referer, extracted_at").execute()
         now = int(time.time())
         for row in (res.data or []):
+            existing_rows[row["url"]] = row
             if row.get("stream_url") and row.get("extracted_at") and (now - row["extracted_at"] < FRESH_THRESHOLD):
                 existing_fresh[row["url"]] = row
     except Exception as e:
@@ -148,65 +294,56 @@ async def crawl_specific_pages():
             channel="chrome"
         )
         context = await browser.new_context(no_viewport=True)
-        page = await context.new_page()
+        await configure_ad_and_popup_guards(context)
 
         try:
             seen_movies = set()
 
             for target_url in TARGET_URLS:
                 print(f"\n📂 Crawling Target: {target_url}", flush=True)
-
-                await page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
-                await page.wait_for_timeout(2000)
-
-                print("  ⏳ Waiting for movie grid...", flush=True)
+                list_page = await context.new_page()
                 try:
-                    await page.wait_for_selector("article, .ml-item, a[href*='Watch-online']", timeout=20000)
-                    print("  ✅ Movie grid loaded successfully!", flush=True)
-                except Exception:
-                    print("  ⚠️ Movie grid took too long to load. Proceeding anyway...", flush=True)
+                    await list_page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+                    await list_page.wait_for_timeout(1500)
+                    print("  ⏳ Waiting for movie grid...", flush=True)
+                    try:
+                        await list_page.wait_for_selector("article, .ml-item, a[href*='Watch-online']", timeout=20000)
+                        print("  ✅ Movie grid loaded successfully!", flush=True)
+                    except Exception:
+                        print("  ⚠️ Movie grid took too long to load. Proceeding anyway...", flush=True)
 
-                await page.wait_for_timeout(2000)
-                html_content = await page.content()
+                    await list_page.wait_for_timeout(1500)
+                    html_content = await list_page.content()
+                finally:
+                    await list_page.close()
 
-                soup = BeautifulSoup(html_content, "html.parser")
-
-                movies = []
-                for a in soup.find_all("a"):
-                    img = a.find("img")
-                    if img and a.get("href") and "category" not in a["href"] and "page/" not in a["href"]:
-                        title = a.get("title") or img.get("alt") or a.text.strip()
-                        poster = extract_poster_url(img)
-                        if title and len(title) > 2:
-                            movies.append({
-                                "title": title.strip(),
-                                "url": a["href"],
-                                "poster": poster
-                            })
-
+                movies = parse_movie_cards(html_content)
                 print(f"     ✅ Found {len(movies)} movies on this page.", flush=True)
 
                 for idx, m in enumerate(movies, 1):
-                    if m["url"] not in seen_movies:
-                        seen_movies.add(m["url"])
+                    if m["url"] in seen_movies:
+                        continue
+                    seen_movies.add(m["url"])
 
-                        # Skip stream extraction if link is less than 2.5 hours old
-                        if m["url"] in existing_fresh:
-                            cached = existing_fresh[m["url"]]
-                            m["stream_url"] = cached["stream_url"]
-                            m["referer"] = cached["referer"]
-                            m["extracted_at"] = cached["extracted_at"]
-                            if m.get("poster"):
-                                try:
-                                    supabase.table("movies").update({"poster": m["poster"]}).eq("url", m["url"]).execute()
-                                except Exception as e:
-                                    print(f"  ⚠️ Failed to refresh poster for {m['title']}: {e}", flush=True)
-                            MASTER_DATA["movies"].append(m)
-                            print(f"     [{idx}/{len(movies)}] ⏭️ Skipping (fresh): {m['title']}", flush=True)
-                            continue
+                    # Skip stream extraction if link is less than 2.5 hours old
+                    if m["url"] in existing_fresh:
+                        cached = existing_fresh[m["url"]]
+                        m["stream_url"] = cached["stream_url"]
+                        m["referer"] = cached["referer"]
+                        m["extracted_at"] = cached["extracted_at"]
+                        if m.get("poster") and m["poster"] != cached.get("poster"):
+                            try:
+                                supabase.table("movies").update({"poster": m["poster"]}).eq("url", m["url"]).execute()
+                            except Exception as e:
+                                print(f"  ⚠️ Failed to refresh poster for {m['title']}: {e}", flush=True)
+                        MASTER_DATA["movies"].append(m)
+                        print(f"     [{idx}/{len(movies)}] ⏭️ Skipping (fresh): {m['title']}", flush=True)
+                        continue
 
-                        print(f"     [{idx}/{len(movies)}] 🎯 Extracting Stream for: {m['title']}", flush=True)
-                        stream_data = await extract_stream_link(page, m["url"])
+                    print(f"     [{idx}/{len(movies)}] 🎯 Extracting Stream for: {m['title']}", flush=True)
+                    stream_data = await extract_stream_link(context, m["url"])
+
+                    if stream_data["stream_url"]:
                         m["stream_url"] = stream_data["stream_url"]
                         m["referer"] = stream_data["referer"]
                         m["extracted_at"] = stream_data["extracted_at"]
@@ -214,15 +351,37 @@ async def crawl_specific_pages():
                             m["poster"] = stream_data["poster"]
 
                         MASTER_DATA["movies"].append(m)
-
                         try:
                             supabase.table("movies").upsert(m).execute()
-                            status_icon = "✅" if m["stream_url"] else "⚠️ (No stream)"
-                            print(f"     {status_icon} Saved: {m['title']}", flush=True)
+                            print(f"     ✅ Saved: {m['title']}", flush=True)
                         except Exception as e:
                             print(f"  ⚠️ Failed to save {m['title']} to Supabase: {e}", flush=True)
+                    else:
+                        prev = existing_rows.get(m["url"])
+                        if prev and prev.get("stream_url"):
+                            m["stream_url"] = prev["stream_url"]
+                            m["referer"] = prev.get("referer")
+                            m["extracted_at"] = prev.get("extracted_at")
+                            if m.get("poster") and m["poster"] != prev.get("poster"):
+                                try:
+                                    supabase.table("movies").update({"poster": m["poster"]}).eq("url", m["url"]).execute()
+                                except Exception:
+                                    pass
+                            print(f"     ⚠️ Extraction missed, kept previous stream in DB: {m['title']}", flush=True)
+                        else:
+                            m["stream_url"] = None
+                            m["referer"] = None
+                            m["extracted_at"] = None
+                            if not m.get("poster") and stream_data.get("poster"):
+                                m["poster"] = stream_data["poster"]
+                            try:
+                                supabase.table("movies").upsert(m).execute()
+                            except Exception:
+                                pass
+                            print(f"     ⚠️ (No stream) Saved metadata only: {m['title']}", flush=True)
+                        MASTER_DATA["movies"].append(m)
 
-                        await asyncio.sleep(random.uniform(1.0, 2.5))
+                    await asyncio.sleep(random.uniform(0.5, 1.2))
 
         except Exception as e:
             print(f"❌ Critical Crawler Error: {e}", flush=True)
@@ -270,9 +429,9 @@ async def get_stream(movie_url: str):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=False, channel="chrome")
         context = await browser.new_context(no_viewport=True)
-        page = await context.new_page()
+        await configure_ad_and_popup_guards(context)
 
-        stream_data = await extract_stream_link(page, movie_url)
+        stream_data = await extract_stream_link(context, movie_url)
         await browser.close()
 
         if stream_data["stream_url"]:
