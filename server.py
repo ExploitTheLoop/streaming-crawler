@@ -76,6 +76,14 @@ def find_m3u8_in_text(text: str):
     return match.group(0) if match else None
 
 
+def is_portable_stream_url(url: str) -> bool:
+    """Return True if the stream URL is not locked to a crawler runner IP (i=0.0 or no i= param)."""
+    if not url:
+        return False
+    m = re.search(r'[?&]i=([^&]+)', url)
+    return not m or m.group(1) == "0.0"
+
+
 @app.on_event("startup")
 async def startup_event():
     """Fetch the domain from Supabase on startup."""
@@ -199,28 +207,36 @@ async def extract_stream_link(context, movie_url: str):
             except Exception:
                 pass
 
-            for _ in range(8):
-                if captured_url:
+            # Wait briefly for page DOM/iframes, then check embeds directly (prefers portable i=0.0 URLs)
+            await page.wait_for_timeout(2000)
+            page_html = await page.content()
+            found_url, found_ref = await extract_m3u8_from_iframes(context, page, movie_url, page_html)
+            if found_url and is_portable_stream_url(found_url):
+                return {
+                    "stream_url": found_url,
+                    "referer": found_ref or "https://speedostream1.com/",
+                    "extracted_at": int(time.time()),
+                    "poster": poster_fallback,
+                }
+
+            for _ in range(10):
+                if captured_url and is_portable_stream_url(captured_url):
                     break
                 await page.wait_for_timeout(1000)
 
-            if not captured_url:
-                page_html = await page.content()
-                found_url, found_ref = await extract_m3u8_from_iframes(context, page, movie_url, page_html)
-                if found_url:
-                    captured_url = found_url
-                    captured_referer = found_ref or ""
+            best_url = None
+            best_ref = None
+            if captured_url and is_portable_stream_url(captured_url):
+                best_url, best_ref = captured_url, captured_referer
+            elif found_url:
+                best_url, best_ref = found_url, found_ref
+            elif captured_url:
+                best_url, best_ref = captured_url, captured_referer
 
-            if not captured_url:
-                for _ in range(8):
-                    if captured_url:
-                        break
-                    await page.wait_for_timeout(1000)
-
-            if captured_url:
+            if best_url:
                 return {
-                    "stream_url": captured_url,
-                    "referer": captured_referer or "https://speedostream1.com/",
+                    "stream_url": best_url,
+                    "referer": best_ref or "https://speedostream1.com/",
                     "extracted_at": int(time.time()),
                     "poster": poster_fallback,
                 }
@@ -279,7 +295,12 @@ async def crawl_specific_pages():
         now = int(time.time())
         for row in (res.data or []):
             existing_rows[row["url"]] = row
-            if row.get("stream_url") and row.get("extracted_at") and (now - row["extracted_at"] < FRESH_THRESHOLD):
+            if (
+                row.get("stream_url")
+                and is_portable_stream_url(row["stream_url"])
+                and row.get("extracted_at")
+                and (now - row["extracted_at"] < FRESH_THRESHOLD)
+            ):
                 existing_fresh[row["url"]] = row
     except Exception as e:
         print(f"⚠️ Could not preload existing movies: {e}", flush=True)
