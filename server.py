@@ -109,12 +109,8 @@ async def configure_ad_and_popup_guards(context):
     context.on("page", on_popup)
 
     async def route_handler(route):
-        req = route.request
-        url_low = req.url.lower()
+        url_low = route.request.url.lower()
         if any(bad in url_low for bad in BLOCKED_AD_DOMAINS):
-            await route.abort()
-            return
-        if req.resource_type in ("font", "stylesheet"):
             await route.abort()
             return
         await route.continue_()
@@ -301,23 +297,46 @@ async def crawl_specific_pages():
 
             for target_url in TARGET_URLS:
                 print(f"\n📂 Crawling Target: {target_url}", flush=True)
-                list_page = await context.new_page()
-                try:
-                    await list_page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
-                    await list_page.wait_for_timeout(1500)
-                    print("  ⏳ Waiting for movie grid...", flush=True)
+                movies = []
+                for nav_attempt in range(3):
+                    list_page = await context.new_page()
+                    html_content = ""
+                    page_title = ""
                     try:
-                        await list_page.wait_for_selector("article, .ml-item, a[href*='Watch-online']", timeout=20000)
-                        print("  ✅ Movie grid loaded successfully!", flush=True)
-                    except Exception:
-                        print("  ⚠️ Movie grid took too long to load. Proceeding anyway...", flush=True)
+                        await list_page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+                        print("  ⏳ Waiting for movie grid...", flush=True)
+                        try:
+                            await list_page.wait_for_selector(
+                                "article, .ml-item, a[href*='Watch-online']",
+                                state="attached",
+                                timeout=30000,
+                            )
+                            print("  ✅ Movie grid loaded successfully!", flush=True)
+                        except Exception:
+                            print("  ⚠️ Movie grid took too long to load. Checking HTML...", flush=True)
 
-                    await list_page.wait_for_timeout(1500)
-                    html_content = await list_page.content()
-                finally:
-                    await list_page.close()
+                        await list_page.wait_for_timeout(1500)
+                        html_content = await list_page.content()
+                        page_title = await list_page.title()
+                    except Exception as e:
+                        print(f"  ⚠️ Page load error on attempt {nav_attempt + 1}: {e}", flush=True)
+                    finally:
+                        await list_page.close()
 
-                movies = parse_movie_cards(html_content)
+                    movies = parse_movie_cards(html_content)
+                    if not movies:
+                        try:
+                            resp = await context.request.get(target_url, timeout=20000)
+                            if resp.ok:
+                                movies = parse_movie_cards(await resp.text())
+                        except Exception:
+                            pass
+
+                    if movies:
+                        break
+                    print(f"  ⚠️ Attempt {nav_attempt + 1} found 0 items (title='{page_title}'). Retrying...", flush=True)
+                    await asyncio.sleep(3)
+
                 print(f"     ✅ Found {len(movies)} movies on this page.", flush=True)
 
                 for idx, m in enumerate(movies, 1):
