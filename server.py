@@ -213,7 +213,7 @@ async def startup_event():
             {"title": "webseries", "url": TARGET_URLS[3]},
             {"title": "Dual Audio Movies", "url": TARGET_URLS[4]},
             {"title": "Erotic Movies", "url": TARGET_URLS[5]},
-            {"title": "English Series", "url": TARGET_URLS[5]},
+            {"title": "English Series", "url": TARGET_URLS[6]},
         ]
 
         print(f"✅ Domain loaded: {TARGET_DOMAIN}", flush=True)
