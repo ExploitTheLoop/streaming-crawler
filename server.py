@@ -202,14 +202,18 @@ async def startup_event():
             f"{TARGET_DOMAIN}/release-year/2026/",
             f"{TARGET_DOMAIN}/genre/web-series/",
             f"{TARGET_DOMAIN}/genre/dual-audio/",
+            f"{TARGET_DOMAIN}/genre/erotic-movies/",
+            f"{TARGET_DOMAIN}/series/",
         ]
 
         MASTER_DATA["categories"] = [
             {"title": "Trending movies", "url": TARGET_URLS[0]},
-            {"title": "TV Shows", "url": TARGET_URLS[1]},
+            {"title": "Hot Series", "url": TARGET_URLS[1]},
             {"title": "2026 release", "url": TARGET_URLS[2]},
             {"title": "webseries", "url": TARGET_URLS[3]},
-            {"title": "dual audio", "url": TARGET_URLS[4]},
+            {"title": "Dual Audio Movies", "url": TARGET_URLS[4]},
+            {"title": "Erotic Movies", "url": TARGET_URLS[5]},
+            {"title": "English Series", "url": TARGET_URLS[5]},
         ]
 
         print(f"✅ Domain loaded: {TARGET_DOMAIN}", flush=True)
